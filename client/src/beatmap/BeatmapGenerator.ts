@@ -16,12 +16,17 @@ import type { BeatAnalysis, Beatmap, BeatmapDebugReport, BeatNote, LaneIndex, No
 
 /** Nothing before this, so the first ball has time to fly in after PLAY. */
 const LEAD_IN_SEC = 1.8;
+/** Keep final notes clear of sourceNode.onended so the last hit isn't cut off mid-window. */
+const TAIL_MARGIN_SEC = 0.35;
+const HOLD_TAIL_MARGIN_SEC = 0.25;
 /** No two notes closer than this... */
 const MIN_GAP_SEC = 0.14;
 /** ...except a quick pair in the busiest bars (16ths at up to ~140 BPM). */
 const PAIR_GAP_SEC = 0.105;
 /** Same key twice in a row needs at least this long (the game takes the closest note in a lane). */
 const MIN_JACK_SEC = 0.2;
+/** Upper bound on echo pair gaps so slow/half-time tracks don't mark ordinary beats as echoes. */
+const MAX_ECHO_SEC = 0.32;
 /** Rolling caps so bursts stay readable: at most N note starts in any window of W seconds. */
 const ROLLING_CAPS: Array<[number, number]> = [[1.0, 6], [2.0, 10]];
 /** Ceiling for any bar's average note rate. */
@@ -56,6 +61,7 @@ interface Placed {
   type: NoteType;
   holdEndTime?: number;
   switchFrom?: LaneIndex;
+  pinnedLane?: boolean;
 }
 
 export interface GenerateOptions {
@@ -69,6 +75,7 @@ export function generateBeatmap(input: BeatAnalysis, options: GenerateOptions = 
   const analysis = { ...input, onsets: withLocalSalience(input.onsets) };
   const { bpm, duration } = analysis;
   const beatSec = 60 / bpm;
+  const maxNoteTime = duration > leadInSec + TAIL_MARGIN_SEC ? duration - TAIL_MARGIN_SEC : duration;
 
   const bars = analysis.usedFallback ? buildOnsetBars(analysis) : buildGridBars(analysis);
   markImpacts(bars);
@@ -96,9 +103,11 @@ export function generateBeatmap(input: BeatAnalysis, options: GenerateOptions = 
     if (template >= 0) {
       chosen = copyRhythm(bars[template]!, chosenPerBar[template]!, bar);
       // Keep this bar's own pushed accents, which the template can't know about.
+      const barTimes = chosen.map((c) => c.time).sort((x, y) => x - y);
       for (const slot of bar.slots) {
-        if (slot.pos < 0 && slot.salience >= 0.7 && spacingOk(chosen.map((c) => c.time).sort((x, y) => x - y), slot.time, MIN_GAP_SEC)) {
+        if (slot.pos < 0 && slot.salience >= 0.7 && spacingOk(barTimes, slot.time, MIN_GAP_SEC)) {
           chosen.push(slot);
+          insertSorted(barTimes, slot.time);
         }
       }
       // The last bar of a phrase gets a small fill: its weakest note moves to the best unused sound.
@@ -106,14 +115,28 @@ export function generateBeatmap(input: BeatAnalysis, options: GenerateOptions = 
     } else {
       // Right after a drop, play at least a third denser than the bar before it.
       const dropBoost = bar.impact || bars[b - 1]?.impact === true;
-      const prevBar = bars[b - (bar.impact ? 1 : 2)];
-      const prevRate = prevBar ? (chosenPerBar[bars.indexOf(prevBar)]?.length ?? 0) / Math.max(0.25, prevBar.end - prevBar.start) : 0;
+      const prevIdx = b - (bar.impact ? 1 : 2);
+      const prevBar = prevIdx >= 0 ? bars[prevIdx] : undefined;
+      const prevRate = prevBar ? (chosenPerBar[prevIdx]?.length ?? 0) / Math.max(0.25, prevBar.end - prevBar.start) : 0;
       chosen = chooseSlots(bar, beatSec, dropBoost ? prevRate * 1.3 : 0);
     }
     cutByLeadIn[b] = chosen.some((s) => s.time < leadInSec);
-    chosen = chosen.filter((s) => s.time >= leadInSec && fitsSpacing(allChosen, s.time));
-    for (const s of chosen) insertSorted(allChosen, s.time);
-    chosenPerBar[b] = chosen.sort((x, y) => x.time - y.time);
+    // Validate and commit each slot incrementally so notes in the same bar can't chain past spacing or rolling caps.
+    const impactDownbeat = bar.impact ? findImpactDownbeat(bar) : undefined;
+    const minGap = bar.intensity >= 0.75 ? PAIR_GAP_SEC : MIN_GAP_SEC;
+    const ordered = [...chosen].sort((x, y) => {
+      if (x === impactDownbeat) return -1;
+      if (y === impactDownbeat) return 1;
+      return x.time - y.time;
+    });
+    const accepted: Slot[] = [];
+    for (const s of ordered) {
+      if (s.time < leadInSec || s.time > maxNoteTime) continue;
+      if (!spacingOk(allChosen, s.time, minGap) || !withinRollingCaps(allChosen, s.time)) continue;
+      accepted.push(s);
+      insertSorted(allChosen, s.time);
+    }
+    chosenPerBar[b] = accepted.sort((x, y) => x.time - y.time);
   }
 
   // ---- Lanes ----
@@ -124,23 +147,31 @@ export function generateBeatmap(input: BeatAnalysis, options: GenerateOptions = 
     allPitches[Math.floor((allPitches.length * 2) / 3)] ?? 10,
   ];
   const placed: Placed[] = [];
+  const barGridLanes = new Map<number, Map<number, LaneIndex>>();
   const laneUse = [0, 0, 0];
   let prevLane: LaneIndex = 1;
   for (let b = 0; b < bars.length; b++) {
     const chosen = chosenPerBar[b]!;
     if (chosen.length === 0) continue;
+    const bar = bars[b]!;
+    const barGrid = gridSlots(bar);
     const template = templateOf[b]!;
+    const templateGridLanes = template >= 0 ? barGridLanes.get(template) : undefined;
     let lanes: LaneIndex[];
-    if (template >= 0 && placedLanesOf(placed, template).length === chosen.length) {
-      // Repeats keep the exact lanes: same music, same pattern.
-      lanes = placedLanesOf(placed, template);
+    if (templateGridLanes && templateGridLanes.size > 0) {
+      lanes = copyLanesBySlot(chosen, barGrid, templateGridLanes, prevLane, pitchSplits, laneUse);
     } else {
       lanes = assignLanes(chosen, prevLane, pitchSplits, laneUse);
     }
+    const gridLaneMap = new Map<number, LaneIndex>();
     chosen.forEach((slot, i) => {
-      placed.push({ time: noteTime(slot), slot, bar: b, lane: lanes[i]!, type: 'normal' });
-      laneUse[lanes[i]!]!++;
+      const lane = lanes[i]!;
+      placed.push({ time: noteTime(slot, leadInSec, maxNoteTime), slot, bar: b, lane, type: 'normal' });
+      laneUse[lane]!++;
+      const gridIdx = barGrid.indexOf(slot);
+      if (gridIdx >= 0) gridLaneMap.set(gridIdx, lane);
     });
+    if (gridLaneMap.size > 0) barGridLanes.set(b, gridLaneMap);
     prevLane = lanes[lanes.length - 1]!;
   }
   placed.sort((a, b) => a.time - b.time);
@@ -149,7 +180,10 @@ export function generateBeatmap(input: BeatAnalysis, options: GenerateOptions = 
   // Drops open on the centre key.
   for (const p of placed) {
     const bar = bars[p.bar]!;
-    if (bar.impact && p.slot === bar.slots.find((s) => s.pos === 0)) p.lane = 1;
+    if (bar.impact && p.slot === findImpactDownbeat(bar)) {
+      p.lane = 1;
+      p.pinnedLane = true;
+    }
   }
   enforcePlayability(placed);
   addHolds(placed, bars, analysis, beatSec);
@@ -173,10 +207,26 @@ export function generateBeatmap(input: BeatAnalysis, options: GenerateOptions = 
 
   return {
     metadata: { title: 'Uploaded Track', duration },
-    timing: { bpm, beatDuration: 60000 / bpm, offsetMs: 0 },
+    timing: { bpm, beatDuration: 60000 / bpm, offsetMs: beatPhaseOffsetMs(analysis.beatTimes, beatSec) },
     notes,
     debug,
   };
+}
+
+function beatPhaseOffsetMs(beatTimes: number[], beatSec: number): number {
+  if (beatTimes.length === 0 || !Number.isFinite(beatSec) || beatSec <= 0) return 0;
+  const sample = beatTimes.slice(0, 16);
+  let sinSum = 0;
+  let cosSum = 0;
+  for (const t of sample) {
+    const angle = (2 * Math.PI * (t % beatSec)) / beatSec;
+    sinSum += Math.sin(angle);
+    cosSum += Math.cos(angle);
+  }
+  if (Math.hypot(sinSum, cosSum) < 1e-6) return 0;
+  let phase = Math.atan2(sinSum, cosSum) / (2 * Math.PI);
+  if (phase < 0) phase += 1;
+  return Math.round(phase * beatSec * 1000);
 }
 
 /**
@@ -196,7 +246,7 @@ function withLocalSalience(onsets: OnsetEvent[]): OnsetEvent[] {
     const relative = Math.min(1, onset.strength / Math.max(0.03, p75));
     // Squared, so only onsets that clearly stand out locally get lifted, not every bump.
     // Near-silence (~32 dB or more below the song's loud parts) can't carry notes at all.
-    const audibility = Math.min(1, Math.max(0, (onset.loudness - 0.02) / 0.1));
+    const audibility = Math.min(1, Math.max(0, (onset.loudness - 0.08) / 0.22));
     const lifted = onset.strength >= 0.05 ? Math.max(onset.strength, 0.55 * relative * relative) : onset.strength;
     result.push({ ...onset, strength: lifted * audibility });
   }
@@ -231,7 +281,7 @@ function buildGridBars(analysis: BeatAnalysis): Bar[] {
     }
   }
   attachOnsets(slots, onsets, typical / positions.length);
-  addOffGridSlots(slots, onsets);
+  addOffGridSlots(slots, onsets, typical);
 
   const bars: Bar[] = [];
   const firstBarStart = downbeatOffset > 0 ? -(4 - downbeatOffset) : 0;
@@ -294,25 +344,33 @@ function attachOnsets(slots: Slot[], onsets: OnsetEvent[], slotSpacing: number) 
  * A big hit that falls between grid points (a syncopated fill, a pushed accent)
  * is still something you hear, so it becomes its own candidate slot.
  */
-function addOffGridSlots(slots: Slot[], onsets: OnsetEvent[]) {
+function addOffGridSlots(slots: Slot[], onsets: OnsetEvent[], typicalBeatSec: number) {
+  if (slots.length === 0) return;
+  const maxAttachDist = Math.max(0.12, typicalBeatSec * 0.6);
   const extra: Slot[] = [];
+  let cursor = 0;
   for (const onset of onsets) {
     if (onset.strength < 0.7) continue;
-    let nearest = Infinity;
-    let beat = -1;
-    for (const s of slots) {
-      const d = Math.abs(s.time - onset.time);
-      if (d < nearest) {
-        nearest = d;
-        beat = s.beat;
+    while (cursor + 1 < slots.length && slots[cursor + 1]!.time <= onset.time) cursor++;
+    let bestIdx = cursor;
+    let nearest = Math.abs(slots[cursor]!.time - onset.time);
+    if (cursor + 1 < slots.length) {
+      const nextDist = Math.abs(slots[cursor + 1]!.time - onset.time);
+      if (nextDist < nearest) {
+        nearest = nextDist;
+        bestIdx = cursor + 1;
       }
-      if (s.time > onset.time + 0.1) break;
     }
-    if (nearest < 0.06) continue;
-    extra.push({ time: onset.time, beat, pos: -1, metric: 0.15, salience: onset.strength, onset });
+    if (nearest < 0.06 || nearest > maxAttachDist) continue;
+    extra.push({ time: onset.time, beat: slots[bestIdx]!.beat, pos: -1, metric: 0.15, salience: onset.strength, onset });
   }
   slots.push(...extra);
   slots.sort((a, b) => a.time - b.time);
+}
+
+function findImpactDownbeat(bar: Bar): Slot | undefined {
+  if (bar.slots.length === 0 || bar.slots[0]!.beat < 0) return undefined;
+  return bar.slots.find((s) => s.pos === 0);
 }
 
 function markImpacts(bars: Bar[]) {
@@ -358,19 +416,22 @@ function chooseSlots(bar: Bar, beatSec: number, minRate = 0): Slot[] {
     .sort((a, b) => score(b) - score(a));
 
   const chosen: Slot[] = [];
+  const chosenTimes: number[] = [];
+  // Seed a drop bar's downbeat first so subsequent candidates respect its spacing.
+  if (bar.impact) {
+    const downbeat = findImpactDownbeat(bar);
+    if (downbeat && downbeat.salience >= MIN_SALIENCE * 0.5) {
+      chosen.push(downbeat);
+      chosenTimes.push(downbeat.time);
+    }
+  }
   for (const slot of ranked) {
     if (chosen.length >= target) break;
-    const times = chosen.map((c) => c.time).sort((a, b) => a - b);
-    if (!spacingOk(times, slot.time, pairGap)) continue;
-    if (!withinRollingCaps(times, slot.time)) continue;
+    if (chosen.includes(slot)) continue;
+    if (!spacingOk(chosenTimes, slot.time, pairGap)) continue;
+    if (!withinRollingCaps(chosenTimes, slot.time)) continue;
     chosen.push(slot);
-  }
-  // A drop always lands on its first beat.
-  if (bar.impact) {
-    const downbeat = bar.slots.find((s) => s.pos === 0);
-    if (downbeat && downbeat.salience >= MIN_SALIENCE * 0.5 && !chosen.includes(downbeat)) {
-      chosen.push(downbeat);
-    }
+    insertSorted(chosenTimes, slot.time);
   }
   return chosen;
 }
@@ -489,9 +550,12 @@ function assignLanes(chosen: Slot[], prevLane: LaneIndex, splits: [number, numbe
 
   // One timbre: move with the melody, bouncing off the edges.
   const lanes: LaneIndex[] = [];
-  let lane: LaneIndex = prevLane;
   const leastUsed = laneUse.indexOf(Math.min(...laneUse)) as LaneIndex;
-  let direction = leastUsed > prevLane ? 1 : leastUsed < prevLane ? -1 : prevLane === 2 ? -1 : 1;
+  let lane: LaneIndex = prevLane;
+  if (chosen.length === 1 && laneUse[prevLane]! > Math.min(...laneUse) + 1) {
+    const step = leastUsed > prevLane ? 1 : -1;
+    lane = Math.max(0, Math.min(2, prevLane + step)) as LaneIndex;
+  }
   for (let i = 0; i < chosen.length; i++) {
     if (i > 0) {
       const delta = pitches[i]! - pitches[i - 1]!;
@@ -500,7 +564,7 @@ function assignLanes(chosen: Slot[], prevLane: LaneIndex, splits: [number, numbe
         lanes.push(lane);
         continue;
       }
-      direction = delta > 0 ? 1 : -1;
+      let direction = delta > 0 ? 1 : -1;
       let next = lane + direction;
       if (next < 0 || next > 2) {
         direction = -direction;
@@ -511,6 +575,34 @@ function assignLanes(chosen: Slot[], prevLane: LaneIndex, splits: [number, numbe
     lanes.push(lane);
   }
   return lanes;
+}
+
+function copyLanesBySlot(
+  chosen: Slot[],
+  barGrid: Slot[],
+  templateGridLanes: Map<number, LaneIndex>,
+  prevLane: LaneIndex,
+  splits: [number, number],
+  laneUse: number[],
+): LaneIndex[] {
+  const laneFor = (p: number): LaneIndex => (p < splits[0] ? 0 : p < splits[1] ? 1 : 2);
+  let lastLane = prevLane;
+  return chosen.map((slot) => {
+    const gridIdx = barGrid.indexOf(slot);
+    const copied = gridIdx >= 0 ? templateGridLanes.get(gridIdx) : undefined;
+    if (copied !== undefined) {
+      lastLane = copied;
+      return copied;
+    }
+    let lane = laneFor(pitchOf(slot));
+    if (lane === lastLane) {
+      const others = ([0, 1, 2] as LaneIndex[]).filter((l) => l !== lastLane);
+      others.sort((a, b) => laneUse[a]! - laneUse[b]!);
+      lane = others[0]!;
+    }
+    lastLane = lane;
+    return lane;
+  });
 }
 
 function pitchOf(slot: Slot): number {
@@ -541,10 +633,6 @@ function clusterPitches(pitches: number[]): number[] {
   return groups;
 }
 
-function placedLanesOf(placed: Placed[], bar: number): LaneIndex[] {
-  return placed.filter((p) => p.bar === bar).sort((a, b) => a.time - b.time).map((p) => p.lane);
-}
-
 function mirror(lane: LaneIndex): LaneIndex {
   return (2 - lane) as LaneIndex;
 }
@@ -561,17 +649,29 @@ function enforcePlayability(placed: Placed[]) {
       const tooFast = gap < MIN_JACK_SEC;
       const tooLong = (streak >= 4 && gap < 0.4) || streak >= 7;
       if (tooFast || tooLong) {
-        // Move to whichever other lane was used longest ago (and isn't the next note's).
-        const others = ([0, 1, 2] as LaneIndex[]).filter((l) => l !== prev.lane);
-        const lastUse = (lane: LaneIndex) => {
-          for (let k = i - 1; k >= 0; k--) if (placed[k]!.lane === lane) return k;
+        const lastUse = (lane: LaneIndex, beforeIdx: number) => {
+          for (let k = beforeIdx; k >= 0; k--) if (placed[k]!.lane === lane) return k;
           return -1;
         };
+        if (note.pinnedLane && !prev.pinnedLane) {
+          const beforePrev = placed[i - 2];
+          const others = ([0, 1, 2] as LaneIndex[]).filter((l) => l !== note.lane);
+          others.sort((a, b) => {
+            const clashA = beforePrev && beforePrev.lane === a && prev.time - beforePrev.time < MIN_JACK_SEC ? 1 : 0;
+            const clashB = beforePrev && beforePrev.lane === b && prev.time - beforePrev.time < MIN_JACK_SEC ? 1 : 0;
+            return clashA - clashB || lastUse(a, i - 2) - lastUse(b, i - 2);
+          });
+          prev.lane = others[0]!;
+          streak = 1;
+          continue;
+        }
+        // Move to whichever other lane was used longest ago (and isn't the next note's).
+        const others = ([0, 1, 2] as LaneIndex[]).filter((l) => l !== prev.lane);
         const next = placed[i + 1];
         others.sort((a, b) => {
           const clashA = next && next.lane === a && next.time - note.time < MIN_JACK_SEC ? 1 : 0;
           const clashB = next && next.lane === b && next.time - note.time < MIN_JACK_SEC ? 1 : 0;
-          return clashA - clashB || lastUse(a) - lastUse(b);
+          return clashA - clashB || lastUse(a, i - 1) - lastUse(b, i - 1);
         });
         note.lane = others[0]!;
         streak = 1;
@@ -584,10 +684,46 @@ function enforcePlayability(placed: Placed[]) {
 
 // ---------- Specials ----------
 
+function selectAcrossSong<T extends { time: number; score: number }>(
+  candidates: T[],
+  limit: number,
+  duration: number,
+  canTake?: (item: T, chosen: T[]) => boolean,
+): T[] {
+  if (limit <= 0 || candidates.length === 0) return [];
+  const bucketCount = 4;
+  const span = Math.max(1, duration) / bucketCount;
+  const buckets: T[][] = Array.from({ length: bucketCount }, () => []);
+  for (const item of candidates) {
+    const idx = Math.min(bucketCount - 1, Math.max(0, Math.floor(item.time / span)));
+    buckets[idx]!.push(item);
+  }
+  for (const bucket of buckets) bucket.sort((a, b) => b.score - a.score);
+
+  const chosen: T[] = [];
+  let progressed = true;
+  while (chosen.length < limit && progressed) {
+    progressed = false;
+    for (const bucket of buckets) {
+      while (bucket.length > 0 && chosen.length < limit) {
+        const next = bucket.shift()!;
+        if (!canTake || canTake(next, chosen)) {
+          chosen.push(next);
+          progressed = true;
+          break;
+        }
+      }
+    }
+  }
+  return chosen;
+}
+
 function addHolds(placed: Placed[], bars: Bar[], analysis: BeatAnalysis, beatSec: number) {
   const maxHolds = Math.floor(placed.length * 0.14);
-  let holds = 0;
-  for (let i = 0; i < placed.length && holds < maxHolds; i++) {
+  if (maxHolds <= 0) return;
+  const maxHoldEnd = Math.max(0, analysis.duration - HOLD_TAIL_MARGIN_SEC);
+  const candidates: Array<{ note: Placed; time: number; end: number; score: number }> = [];
+  for (let i = 0; i < placed.length; i++) {
     const note = placed[i]!;
     const next = placed[i + 1];
     const gap = (next ? next.time : analysis.duration) - note.time;
@@ -595,56 +731,70 @@ function addHolds(placed: Placed[], bars: Bar[], analysis: BeatAnalysis, beatSec
     const bar = bars[note.bar]!;
     if (gap < Math.max(1.5 * beatSec, 0.65)) continue;
     if (i > 0 && note.time - placed[i - 1]!.time < 0.3) continue;
-    if (bar.impact && note.slot === bar.slots.find((s) => s.pos === 0)) continue;
+    if (bar.impact && note.slot === findImpactDownbeat(bar)) continue;
     // Sustained sounds get held; in calm stretches, so does the last note before a long rest.
     const phraseEnd = gap >= 2.5 * beatSec && bar.intensity < 0.6 && sustain >= 0.3;
     if ((sustain < 0.5 && !phraseEnd) || bar.intensity > 0.85) continue;
     const release = Math.max(0.5 * beatSec, 0.3);
-    const rawEnd = Math.min(note.time + 4 * beatSec, note.time + gap - release);
+    const rawEnd = Math.min(note.time + 4 * beatSec, note.time + gap - release, maxHoldEnd);
     // Snap the release to the half-beat grid so it ends on the music.
     const end = note.time + Math.floor((rawEnd - note.time) / (beatSec / 2)) * (beatSec / 2);
     if (end - note.time < Math.max(0.75 * beatSec, 0.4)) continue;
-    note.type = 'hold';
-    note.holdEndTime = end;
-    holds++;
+    const score = sustain + 0.25 * Math.min(1, gap / (4 * beatSec)) + (phraseEnd ? 0.15 : 0);
+    candidates.push({ note, time: note.time, end, score });
+  }
+  for (const picked of selectAcrossSong(candidates, maxHolds, analysis.duration)) {
+    picked.note.type = 'hold';
+    picked.note.holdEndTime = picked.end;
   }
 }
 
 function addSwitches(placed: Placed[], bars: Bar[], beatSec: number) {
   const maxSwitches = Math.floor(placed.length * 0.06);
-  let switches = 0;
-  let lastSwitchBar = -99;
-  for (let i = 1; i < placed.length - 1 && switches < maxSwitches; i++) {
+  if (maxSwitches <= 0) return;
+  const duration = bars.length > 0 ? bars[bars.length - 1]!.end : 1;
+  const candidates: Array<{ index: number; note: Placed; bar: number; time: number; score: number }> = [];
+  for (let i = 1; i < placed.length - 1; i++) {
     const note = placed[i]!;
     if (note.type !== 'normal') continue;
     const bar = bars[note.bar]!;
-    const before = note.time - placed[i - 1]!.time;
+    const prevEnd = placed[i - 1]!.holdEndTime ?? placed[i - 1]!.time;
+    const before = note.time - prevEnd;
     const after = placed[i + 1]!.time - note.time;
     // An accent stands out from the notes around it.
     const around = [placed[i - 2], placed[i - 1], placed[i + 1], placed[i + 2]].filter((p): p is Placed => p !== undefined);
     const aroundMean = around.reduce((s2, p) => s2 + p.slot.salience, 0) / Math.max(1, around.length);
     const accent = note.slot.salience >= 0.8 && note.slot.salience >= aroundMean * 1.25;
     // The first beat of a drop stays a plain note: the payoff there is density, not a trick ball.
-    const isDropDownbeat = bar.impact && note.slot === bar.slots.find((s) => s.pos === 0);
+    const isDropDownbeat = bar.impact && note.slot === findImpactDownbeat(bar);
     if (!accent || isDropDownbeat) continue;
     if (before < Math.max(0.3, 0.9 * beatSec) || after < Math.max(0.3, 0.7 * beatSec) || bar.intensity < 0.4) continue;
-    if (note.bar - lastSwitchBar < 2) continue;
-    const prev = placed[i - 1]!.lane;
-    note.type = 'switch';
-    note.switchFrom = note.lane === 1 ? (prev === 0 ? 2 : 0) : (mirror(note.lane));
-    lastSwitchBar = note.bar;
-    switches++;
+    const score = note.slot.salience - aroundMean + 0.4 * bar.intensity;
+    candidates.push({ index: i, note, bar: note.bar, time: note.time, score });
+  }
+  const picked = selectAcrossSong(
+    candidates,
+    maxSwitches,
+    duration,
+    (cand, chosen) => chosen.every((c) => Math.abs(cand.bar - c.bar) >= 2),
+  );
+  for (const item of picked) {
+    const prev = placed[item.index - 1]!.lane;
+    item.note.type = 'switch';
+    item.note.switchFrom = item.note.lane === 1 ? (prev === 0 ? 2 : 0) : mirror(item.note.lane);
   }
 }
 
 /** The second hit of a quick double on the same key shows as an echo. */
 function markEchoes(placed: Placed[], beatSec: number) {
+  const maxEchoGap = Math.max(MIN_JACK_SEC + 0.05, Math.min(MAX_ECHO_SEC, beatSec * 0.5 + 0.015));
   for (let i = 1; i < placed.length; i++) {
     const prev = placed[i - 1]!;
     const note = placed[i]!;
     if (note.type !== 'normal' || prev.type === 'hold') continue;
     const beforePrev = placed[i - 2];
-    const isDouble = note.lane === prev.lane && note.time - prev.time <= beatSec * 0.5 + 0.01;
+    const gap = note.time - prev.time;
+    const isDouble = note.lane === prev.lane && gap >= MIN_JACK_SEC - 1e-6 && gap <= maxEchoGap;
     // Only a pair, not the middle of a run on one key.
     if (isDouble && beforePrev?.lane !== prev.lane && placed[i + 1]?.lane !== note.lane) note.type = 'echo';
   }
@@ -652,9 +802,10 @@ function markEchoes(placed: Placed[], beatSec: number) {
 
 // ---------- Helpers ----------
 
-function noteTime(slot: Slot): number {
+function noteTime(slot: Slot, leadInSec: number, maxNoteTime: number): number {
   // Hit on the sound itself when there is one; it's what the player hears.
-  return slot.onset && Math.abs(slot.onset.time - slot.time) <= 0.04 ? slot.onset.time : slot.time;
+  const o = slot.onset;
+  return o && Math.abs(o.time - slot.time) <= 0.04 && o.time >= leadInSec && o.time <= maxNoteTime ? o.time : slot.time;
 }
 
 /**
@@ -679,13 +830,24 @@ function keepSpacingAfterSnap(placed: Placed[]) {
         }
       }
     }
+    for (const [window, cap] of ROLLING_CAPS) {
+      let lo = 0;
+      for (let hi = 0; hi < placed.length; hi++) {
+        while (placed[hi]!.time - placed[lo]!.time >= window) lo++;
+        if (hi - lo + 1 > cap) {
+          for (let j = lo; j <= hi; j++) {
+            const note = placed[j]!;
+            if (note.time !== note.slot.time) {
+              note.time = note.slot.time;
+              changed = true;
+            }
+          }
+        }
+      }
+    }
     if (!changed) return;
     placed.sort((a, b) => a.time - b.time);
   }
-}
-
-function fitsSpacing(sortedTimes: number[], time: number): boolean {
-  return spacingOk(sortedTimes, time, PAIR_GAP_SEC) && withinRollingCaps(sortedTimes, time);
 }
 
 /**

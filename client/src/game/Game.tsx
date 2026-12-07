@@ -704,7 +704,7 @@ export default function Game({ beatmap, getCurrentTime, isPlaying, volume, onSou
         nowMs,
         dt,
         songTime: currentTime,
-        beat: isPlaying ? (currentTime * beatmap.timing.bpm) / 60 : nowMs / 900,
+        beat: isPlaying ? ((currentTime - beatmap.timing.offsetMs / 1000) * beatmap.timing.bpm) / 60 : nowMs / 900,
         approachTime,
         notes: Array.from(activeNotes.values()),
         upcomingFeeds,

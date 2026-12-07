@@ -22,8 +22,8 @@ const HOP = 256;
 const BAND_EDGES = [30, 150, 500, 3000, 10000];
 const MIN_BPM = 60;
 const MAX_BPM = 200;
-const PRIOR_CENTER_BPM = 115;
-const PRIOR_WIDTH_OCTAVES = 0.75;
+const PRIOR_CENTER_BPM = 128;
+const PRIOR_WIDTH_OCTAVES = 0.85;
 const DP_TIGHTNESS = 120;
 const FLUX_LAG = 2;
 const SLOW_LAG_SEC = 0.12;
@@ -35,6 +35,7 @@ interface Features {
   frameRate: number;
   frameTime: (f: number) => number;
   bandFlux: Float32Array[];
+  bandBinCounts: number[];
   fluxPitch: Float32Array;
   slowFlux: Float32Array;
   slowPitch: Float32Array;
@@ -50,15 +51,16 @@ export async function analyzeBeatmap(audioBuffer: AudioLike): Promise<BeatAnalys
   const duration = audioBuffer.duration;
   const signal = resample(mixToMono(audioBuffer), audioBuffer.sampleRate, ANALYSIS_RATE);
   const feat = extractFeatures(signal);
-  const { frames, frameRate, frameTime, bandFlux } = feat;
+  const { frames, frameRate, frameTime, bandFlux, bandBinCounts } = feat;
 
-  // Balance bands so hi-hats (many bins) don't drown out kicks (few bins).
-  const bandScale = bandFlux.map((flux) => 1 / Math.max(1e-6, percentile(flux, 95)));
+  // Balance bands per bin with a global floor so empty frequency bands don't amplify rumble/hiss.
+  const p95 = bandFlux.map((flux) => percentile(flux, 95));
+  const maxPerBin = Math.max(...p95.map((p, b) => p / bandBinCounts[b]!));
+  const bandScale = p95.map((p, b) => 1 / Math.max(1e-6, p, maxPerBin * bandBinCounts[b]! * 0.08));
   const odf = weightedFlux(bandFlux, bandScale, [1.0, 0.8, 1.0, 0.7]);
 
-  // Pulse curve for tempo and beats: the beat lives in kick and snare; off-beat
-  // hi-hats would otherwise pull it half a beat late.
-  const pulse = weightedFlux(bandFlux, bandScale, [1.6, 1.0, 0.8, 0.35]);
+  // Pulse curve for tempo and beats: keep kick and snare balanced so fast kick-snare grooves don't halve.
+  const pulse = weightedFlux(bandFlux, bandScale, [1.3, 1.0, 1.0, 0.35]);
   const pulseMean = movingAverage(pulse, Math.round(frameRate * 0.25));
   const novelty = new Float32Array(frames);
   for (let f = 0; f < frames; f++) novelty[f] = Math.max(0, pulse[f]! - pulseMean[f]!);
@@ -67,9 +69,13 @@ export async function analyzeBeatmap(audioBuffer: AudioLike): Promise<BeatAnalys
   const std = Math.sqrt(sq / Math.max(1, frames)) || 1;
   for (let f = 0; f < frames; f++) novelty[f] = novelty[f]! / std;
 
+  const frameDb = new Float32Array(frames);
+  for (let f = 0; f < frames; f++) frameDb[f] = 10 * Math.log10(1e-10 + feat.energy[f]!);
+  const loudRef = percentile(frameDb, 95);
+
   const tempo = estimateTempo(novelty, frameRate);
   const period = (60 / tempo.bpm) * frameRate;
-  const beatFrames = trimToActiveRegion(trackBeats(novelty, period), novelty, frameRate);
+  const beatFrames = trimToActiveRegion(trackBeats(novelty, period), novelty, frameDb, loudRef, period, frameRate);
   let beatTimes = beatFrames.map(frameTime);
 
   const usedFallback = tempo.confidence < 0.12 || beatTimes.length < 8;
@@ -86,10 +92,6 @@ export async function analyzeBeatmap(audioBuffer: AudioLike): Promise<BeatAnalys
     for (let d = -2; d <= 2; d++) m = Math.max(m, novelty[f + d] ?? 0);
     return clamp01(m / peakRef);
   });
-
-  const frameDb = new Float32Array(frames);
-  for (let f = 0; f < frames; f++) frameDb[f] = 10 * Math.log10(1e-10 + feat.energy[f]!);
-  const loudRef = percentile(frameDb, 95);
 
   const onsets = pickOnsets(feat, odf, bandScale, frameDb, loudRef);
   addSoftOnsets(onsets, feat, frameDb, loudRef);
@@ -155,6 +157,7 @@ function extractFeatures(signal: Float32Array): Features {
     frameRate,
     frameTime: (f: number) => (f * HOP + N_FFT / 2) / ANALYSIS_RATE,
     bandFlux: [0, 1, 2, 3].map(() => new Float32Array(frames)),
+    bandBinCounts: [0, 1, 2, 3].map((b) => Math.max(1, bandBins[b + 1]! - Math.max(1, bandBins[b]!))),
     fluxPitch: new Float32Array(frames),
     slowFlux: new Float32Array(frames),
     slowPitch: new Float32Array(frames),
@@ -208,7 +211,8 @@ function extractFeatures(signal: Float32Array): Features {
       for (let b = 0; b < 4; b++) {
         let sum = 0;
         for (let k = Math.max(1, bandBins[b]!); k < bandBins[b + 1]!; k++) {
-          const refMax = Math.max(ref[k - 1]!, ref[k]!, ref[k + 1] ?? 0);
+          // Band 0 bins are ~21.5 Hz wide (~3-4 semitones); skip frequency max-filtering and avoid DC bin 0.
+          const refMax = b === 0 ? ref[k]! : Math.max(ref[k - 1]!, ref[k]!, ref[k + 1] ?? 0);
           const rise = cur[k]! - refMax;
           if (rise > 0) {
             sum += rise;
@@ -254,7 +258,8 @@ function weightedFlux(bandFlux: Float32Array[], scale: number[], weights: number
 function estimateTempo(novelty: Float32Array, frameRate: number): { bpm: number; confidence: number } {
   const n = novelty.length;
   const minLag = Math.floor((60 / MAX_BPM) * frameRate);
-  const maxLag = Math.ceil((60 / MIN_BPM) * frameRate) * 2 + 2;
+  const beatMaxLag = Math.ceil((60 / MIN_BPM) * frameRate);
+  const maxLag = beatMaxLag * 4 + 2;
   let mean = 0;
   for (const v of novelty) mean += v;
   mean /= Math.max(1, n);
@@ -270,32 +275,31 @@ function estimateTempo(novelty: Float32Array, frameRate: number): { bpm: number;
   }
   const ac0 = ac[0]! || 1;
   const acAt = (lag: number) => {
+    if (lag >= maxLag) return 0;
     const i = Math.floor(lag);
     const frac = lag - i;
     return ((ac[i] ?? 0) * (1 - frac) + (ac[i + 1] ?? 0) * frac) / ac0;
   };
 
-  // Score a period by its own peak plus its double (bar-level) and half (8ths)
-  // lags, weighted by a log-normal prior around a comfortable quarter-note tempo.
+  // Score a period by its 1-beat, 2-beat and 4-beat (bar) lags so true tempo gets bar credit without half-time stealing lag/2.
   let best = { bpm: 120, score: -Infinity, lag: (60 / 120) * frameRate };
   for (let bpm = MIN_BPM; bpm <= MAX_BPM; bpm += 0.25) {
     const lag = (60 / bpm) * frameRate;
     if (lag < minLag) continue;
-    const raw = acAt(lag) + 0.5 * acAt(lag * 2) + 0.25 * acAt(lag / 2);
+    const raw = acAt(lag) + 0.55 * acAt(lag * 2) + 0.35 * acAt(lag * 4);
     const octaves = Math.log2(bpm / PRIOR_CENTER_BPM);
     const prior = Math.exp(-0.5 * (octaves / PRIOR_WIDTH_OCTAVES) ** 2);
     const score = raw * prior;
     if (score > best.score) best = { bpm, score, lag };
   }
 
-  let floor = 0;
-  let count = 0;
-  for (let lag = minLag; lag <= maxLag; lag++) {
-    floor += Math.max(0, acAt(lag));
-    count++;
+  const positiveLags: number[] = [];
+  for (let lag = minLag; lag <= beatMaxLag; lag++) {
+    positiveLags.push(Math.max(0, acAt(lag)));
   }
-  floor /= Math.max(1, count);
-  const confidence = Math.max(0, acAt(best.lag) - floor);
+  const floor = percentile(positiveLags, 50);
+  const peak = Math.max(acAt(best.lag), 0.75 * acAt(best.lag * 2), 0.6 * acAt(best.lag * 4));
+  const confidence = Math.max(0, peak - floor);
   return { bpm: best.bpm, confidence: Number.isFinite(confidence) ? confidence : 0 };
 }
 
@@ -344,22 +348,55 @@ function trackBeats(novelty: Float32Array, period: number): number[] {
   return beats.reverse();
 }
 
-/** Drops beats in leading/trailing stretches with no audible onsets. */
-function trimToActiveRegion(beats: number[], novelty: Float32Array, frameRate: number): number[] {
-  if (beats.length === 0) return beats;
+/** Keeps beats across all audible stretches (including melodic intros/outros) and trims true silence. */
+function trimToActiveRegion(
+  beats: number[],
+  novelty: Float32Array,
+  frameDb: Float32Array,
+  loudRef: number,
+  period: number,
+  frameRate: number,
+): number[] {
+  if (beats.length === 0 || loudRef <= -85) return [];
   const smooth = movingAverage(novelty, Math.round(frameRate * 1.0));
   const threshold = percentile(smooth, 50) * 0.25;
+  const dbSmooth = movingAverage(frameDb, Math.round(frameRate * 0.35));
+  const dbThreshold = loudRef - 30;
+  const isActive = (f: number) =>
+    (dbSmooth[f] ?? -100) >= dbThreshold || (threshold > 0 && (smooth[f] ?? 0) >= threshold);
+
+  let extended = beats;
+  if (Number.isFinite(period) && period > 1) {
+    let firstAudible = -1;
+    for (let f = 0; f < frameDb.length; f++) {
+      if (dbSmooth[f]! >= dbThreshold) {
+        firstAudible = f;
+        break;
+      }
+    }
+    if (firstAudible >= 0 && beats[0]! - firstAudible > period * 0.75) {
+      const prefix: number[] = [];
+      for (let f = beats[0]! - period; f >= firstAudible - period * 0.25; f -= period) {
+        prefix.push(Math.max(0, Math.round(f)));
+      }
+      prefix.reverse();
+      extended = [...prefix, ...beats];
+    }
+  }
+
   let first = 0;
-  while (first < beats.length && smooth[beats[first]!]! < threshold) first++;
-  let last = beats.length - 1;
-  while (last > first && smooth[beats[last]!]! < threshold) last--;
-  return beats.slice(first, last + 1);
+  while (first < extended.length && !isActive(extended[first]!)) first++;
+  if (first >= extended.length) return [];
+  let last = extended.length - 1;
+  while (last > first && !isActive(extended[last]!)) last--;
+  return extended.slice(first, last + 1);
 }
 
 // ---------- Onset events ----------
 
 /** 0..1: how loud a frame is relative to the song's loud parts (0 = 36 dB or more below). */
 function loudnessAt(frameDb: Float32Array, f: number, loudRef: number): number {
+  if (loudRef <= -85) return 0;
   return clamp01((frameDb[f]! - (loudRef - 36)) / 36);
 }
 
@@ -374,7 +411,7 @@ function pickOnsets(feat: Features, odf: Float32Array, bandScale: number[], fram
   let lastPeak = -Infinity;
   for (let f = 2; f < n - 2; f++) {
     const v = odf[f]!;
-    if (v < localMean[f]! * 1.25 + delta) continue;
+    if (v <= 0 || v < localMean[f]! * 1.25 + delta) continue;
     let isPeak = true;
     for (let d = -3; d <= 3; d++) {
       if (d !== 0 && (odf[f + d] ?? 0) > v) {
@@ -522,11 +559,12 @@ function summarizeBeats(beatTimes: number[], duration: number, feat: Features, o
  */
 function findDownbeatOffset(beatTimes: number[], onsets: OnsetEvent[], chroma: Float32Array[]): number {
   if (beatTimes.length < 8) return 0;
+  let onsetCursor = 0;
   const lowAt = (t: number) => {
+    while (onsetCursor < onsets.length && onsets[onsetCursor]!.time < t - 0.06) onsetCursor++;
     let best = 0;
-    for (const o of onsets) {
-      if (o.time < t - 0.06) continue;
-      if (o.time > t + 0.06) break;
+    for (let k = onsetCursor; k < onsets.length && onsets[k]!.time <= t + 0.06; k++) {
+      const o = onsets[k]!;
       best = Math.max(best, o.strength * (0.4 + o.bands[0] + 0.5 * o.bands[1]));
     }
     return best;
@@ -557,10 +595,14 @@ function findDownbeatOffset(beatTimes: number[], onsets: OnsetEvent[], chroma: F
       harmonyScore[i % 4]! += cosineDistance(meanChroma(i - 4, i), meanChroma(i, i + 4));
     }
   });
+  // Scale each signal by its relative contrast so flat four-on-the-floor kick noise can't override real chord changes.
   const norm = (xs: number[]) => {
     const max = Math.max(...xs);
     const min = Math.min(...xs);
-    return xs.map((x) => (max - min > 1e-9 ? (x - min) / (max - min) : 0));
+    const span = max - min;
+    if (span <= 1e-9 || max <= 1e-9) return xs.map(() => 0);
+    const contrast = Math.min(1, span / max / 0.25);
+    return xs.map((x) => ((x - min) / span) * contrast);
   };
   const lowN = norm(lowScore);
   const harmonyN = norm(harmonyScore);
@@ -587,13 +629,17 @@ function detectSubdivision(beatTimes: number[], odf: Float32Array, frameRate: nu
   };
   let straight = 0;
   let triplet = 0;
+  let swing = 0;
   for (let i = 0; i + 1 < beatTimes.length; i++) {
     const a = beatTimes[i]!;
     const span = beatTimes[i + 1]! - a;
+    const third1 = at(a + span / 3);
+    const third2 = at(a + (2 * span) / 3);
     straight += at(a + span / 2);
-    triplet += (at(a + span / 3) + at(a + (2 * span) / 3)) / 2;
+    triplet += (third1 + third2) / 2;
+    swing += third2;
   }
-  return triplet > straight * 1.3 ? 3 : 2;
+  return triplet > straight * 1.3 || swing > straight * 1.4 ? 3 : 2;
 }
 
 /**
@@ -618,9 +664,31 @@ function computeIntensity(beats: BeatSummary): { intensity: number[]; lowWeight:
   const b = norm(beats.brightnessDb, 2);
   const raw = new Float32Array(count);
   for (let i = 0; i < count; i++) raw[i] = 0.2 * a[i]! + 0.35 * l[i]! + 0.25 * w[i]! + 0.2 * b[i]!;
-  const smooth = Array.from(movingAverage(raw, 4));
+  // Edge-preserving smoothing keeps beat-to-beat jitter calm without bleeding drops into pre-drop pauses.
+  const smooth = bilateralSmooth(raw, 3, 0.18);
   let intensity = norm(smooth, 0.04);
   const loudRange = percentile(beats.loudnessDb, 95) - percentile(beats.loudnessDb, 5);
   if (loudRange < 6) intensity = intensity.map((v) => 0.4 + 0.6 * v);
-  return { intensity, lowWeight: Array.from(movingAverage(Float32Array.from(w), 2)) };
+  return { intensity, lowWeight: bilateralSmooth(Float32Array.from(w), 2, 0.22) };
+}
+
+function bilateralSmooth(values: Float32Array, radius: number, sigma: number): number[] {
+  const n = values.length;
+  const out = new Array<number>(n);
+  const invTwoSigmaSq = 1 / (2 * sigma * sigma);
+  for (let i = 0; i < n; i++) {
+    const center = values[i]!;
+    let sum = 0;
+    let weightSum = 0;
+    const lo = Math.max(0, i - radius);
+    const hi = Math.min(n - 1, i + radius);
+    for (let j = lo; j <= hi; j++) {
+      const diff = values[j]! - center;
+      const weight = Math.exp(-diff * diff * invTwoSigmaSq);
+      sum += values[j]! * weight;
+      weightSum += weight;
+    }
+    out[i] = weightSum > 0 ? sum / weightSum : center;
+  }
+  return out;
 }
